@@ -1,0 +1,255 @@
+
+
+process.on("unhandledRejection", console.error)
+
+/* ================= IMPORT ================= */
+import http from "http"
+const fetch = (...args) => import('node-fetch').then(({default: fetch}) => fetch(...args))
+
+/* ================= SERVER ================= */
+http.createServer((req, res) => {
+  res.writeHead(200)
+  res.end("Bot running...")
+}).listen(process.env.PORT || 3000)
+
+/* ================= CONFIG ================= */
+
+const API_KEY = "b8c9062648db441ab0530946eb33a0f2"
+const SYMBOLS = ["GBP/USD","EUR/USD"]
+
+const TELEGRAM_TOKEN = "8679522538:AAHJGezkPpt93giQy1MBMjB4Q9dF7pkA6jo"
+const CHAT_ID = "875108510"
+
+/* 🔥 API SAFE LIMIT */
+const MAX_REQ_PER_MIN = 8
+const REQUEST_DELAY = Math.ceil(60000 / MAX_REQ_PER_MIN) // ~7500ms but loop makes it safe
+
+const sleep = ms => new Promise(r => setTimeout(r, ms))
+
+/* ================= RATE CONTROL ================= */
+
+let requestTimestamps = []
+
+function canRequest(){
+  const now = Date.now()
+
+  // keep only last 60 sec
+  requestTimestamps = requestTimestamps.filter(t => now - t < 60000)
+
+  if(requestTimestamps.length < MAX_REQ_PER_MIN){
+    requestTimestamps.push(now)
+    return true
+  }
+
+  return false
+}
+
+/* ================= TIME FIX ================= */
+
+function formatIST(dateStr){
+  const d = new Date(dateStr + " UTC")
+  return d.toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata" })
+}
+
+/* ================= TELEGRAM ================= */
+
+async function send(msg){
+  try{
+    await fetch(`https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage`,{
+      method:"POST",
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({chat_id:CHAT_ID,text:msg})
+    })
+  }catch{}
+}
+
+/* ================= DATA ================= */
+
+async function getCandles(symbol){
+  try{
+
+    if(!canRequest()){
+      console.log("⏳ Rate limit control → skipping request")
+      return null
+    }
+
+    console.log(`🔍 Scanning ${symbol}...`)
+
+    const url = `https://api.twelvedata.com/time_series?symbol=${symbol}&interval=1min&outputsize=200&apikey=${API_KEY}`
+
+    const r = await fetch(url)
+    const j = await r.json()
+
+    if(j.code === 429){
+      console.log("⚠️ API HARD LIMIT → skip cycle")
+      return null
+    }
+
+    if(!j.values) return null
+
+    return j.values.reverse().map(c=>({
+      open:+c.open,
+      high:+c.high,
+      low:+c.low,
+      close:+c.close,
+      datetime: c.datetime
+    }))
+
+  }catch{
+    return null
+  }
+}
+
+/* ================= INDICATORS ================= */
+
+function ema(arr,n){
+  let k=2/(n+1), e=arr[0]
+  for(let i=1;i<arr.length;i++){
+    e=arr[i]*k + e*(1-k)
+  }
+  return e
+}
+
+function rsi(c,p=14){
+  let g=0,l=0
+  for(let i=c.length-p;i<c.length;i++){
+    let d=c[i]-c[i-1]
+    if(d>=0) g+=d
+    else l-=d
+  }
+  if(l===0) return 100
+  let rs=g/l
+  return 100-(100/(1+rs))
+}
+
+/* ================= ANALYZE ================= */
+
+function analyze(c){
+
+  if(!c || c.length < 50) return null
+
+  let close = c.map(x=>x.close)
+
+  let e5 = ema(close,5)
+  let e10 = ema(close,10)
+  let e50 = ema(close,50)
+
+  let last = c.at(-1)
+  let prev = c.at(-2)
+
+  let r = rsi(close)
+
+  let trendUp = e5 > e10 && e10 > e50
+  let trendDown = e5 < e10 && e10 < e50
+
+  let body = Math.abs(last.close - last.open)
+  let range = last.high - last.low
+
+  if(range === 0) return null
+
+  let avgRange = c.slice(-10).reduce((a,x)=>a+(x.high-x.low),0)/10
+
+  let breakoutUp =
+    last.close > prev.high &&
+    body > range * 0.4 &&
+    range > avgRange * 1.1
+
+  let breakoutDown =
+    last.close < prev.low &&
+    body > range * 0.4 &&
+    range > avgRange * 1.1
+
+  if(breakoutUp) return "CALL"
+  if(breakoutDown) return "PUT"
+
+  if(prev.close > prev.open && last.close > prev.close) return "CALL"
+  if(prev.close < prev.open && last.close < prev.close) return "PUT"
+
+  if(trendUp && r < 80 && last.close > e5) return "CALL"
+  if(trendDown && r > 20 && last.close < e5) return "PUT"
+
+  return null
+}
+
+/* ================= ENGINE ================= */
+
+let activeTrade = null
+let pendingSignal = null
+let lastCandleTime = {}
+
+async function live(){
+
+  console.log("🚀 FINAL API-SAFE ENGINE RUNNING...\n")
+
+  let pairIndex = 0
+
+  while(true){
+
+    const pair = SYMBOLS[pairIndex]
+
+    let c = await getCandles(pair)
+
+    if(c){
+
+      let last = c.at(-1)
+
+      if(lastCandleTime[pair] !== last.datetime){
+
+        lastCandleTime[pair] = last.datetime
+
+        if(pendingSignal && pendingSignal.pair === pair){
+
+          let entry = last.open
+          let entryTime = formatIST(last.datetime)
+
+          let expiryDate = new Date(last.datetime + " UTC")
+          expiryDate.setMinutes(expiryDate.getMinutes() + 2)
+
+          let exitTime = expiryDate.toLocaleTimeString("en-IN",{timeZone:"Asia/Kolkata"})
+
+          let msg = `${pair}
+${pendingSignal.type}
+${entryTime}
+${exitTime}`
+
+          await send(msg)
+
+          activeTrade = {
+            pair,
+            type: pendingSignal.type,
+            entry,
+            expiry: expiryDate.getTime()
+          }
+
+          pendingSignal = null
+        }
+
+        let signal = analyze(c.slice(0, -1))
+
+        if(signal && !activeTrade){
+          pendingSignal = {pair, type: signal}
+        }
+      }
+
+      if(activeTrade && Date.now() >= activeTrade.expiry){
+
+        let price = last.close
+
+        let win = activeTrade.type === "CALL"
+          ? price > activeTrade.entry
+          : price < activeTrade.entry
+
+        await send(`${activeTrade.pair}\n${win ? "WIN" : "LOSS"}`)
+
+        activeTrade = null
+      }
+    }
+
+    pairIndex = (pairIndex + 1) % SYMBOLS.length
+
+    await sleep(REQUEST_DELAY)
+  }
+}
+
+live()
+
